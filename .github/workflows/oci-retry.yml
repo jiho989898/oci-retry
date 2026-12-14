@@ -1,21 +1,26 @@
 name: oci-retry
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "17 */3 * * *"   # 보조용: 체인이 끊겼을 때 3시간마다 다시 시작
   workflow_dispatch:
 
 concurrency:
   group: oci-retry
   cancel-in-progress: false
 
+permissions:
+  contents: read
+  actions: write   # 스스로 다시 실행/비활성화하기 위해 필요
+
 jobs:
   try:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 355   # 러너 최대 6시간(360분)보다 짧게
     steps:
       - uses: actions/checkout@v4
       - run: pip install oci-cli
       - name: Launch
+        id: launch
         env:
           OCI_USER: ${{ secrets.OCI_USER }}
           OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
@@ -23,4 +28,16 @@ jobs:
           OCI_KEY_CONTENT: ${{ secrets.OCI_KEY }}
           OCI_SSH_PUBKEY: ${{ secrets.OCI_SSH_PUBKEY }}
           OCI_REGION: ap-singapore-1
+          LOOP_MINUTES: "340"   # 이 실행에서 반복 시도할 시간(분)
+          INTERVAL: "120"       # 시도 간격(초)
         run: bash oci_arm.sh launch
+      - name: Restart this workflow
+        if: steps.launch.outputs.created == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run oci-retry.yml --repo "$GITHUB_REPOSITORY"
+      - name: Disable workflow after success
+        if: steps.launch.outputs.created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable oci-retry.yml --repo "$GITHUB_REPOSITORY"
