@@ -67,7 +67,7 @@ OUT=$(oci iam region-subscription list 2>&1) || {
   bad "인증 실패 → user/tenancy/fingerprint/개인키/리전 확인"
   echo "$OUT" | grep -E '"code"|"message"' | head -3; die "인증되지 않으면 진행할 수 없습니다."; }
 ok "인증 성공"
-HOME_REGION=$(echo "$OUT" | grep -B3 '"is-home-region": true' | grep '"region-name"' | head -1 | sed 's/.*: "\(.*\)".*/\1/')
+HOME_REGION=$(val oci iam region-subscription list --query 'data[?"is-home-region"==`true`]."region-name" | [0]' --raw-output)
 if [ -n "$HOME_REGION" ]; then
   [ "$HOME_REGION" = "$OCI_REGION" ] && ok "홈 리전과 일치 ($OCI_REGION)" \
     || bad "홈 리전은 $HOME_REGION 인데 $OCI_REGION 을 지정함 (Always Free는 홈 리전만 가능)"
@@ -169,18 +169,38 @@ if [ "$CNT" -gt 0 ]; then
   exit 0
 fi
 META=$(printf '{"ssh_authorized_keys": "%s"}' "$SSH_PUB")
-for AD in "${ADS[@]}"; do
-  echo "  시도: $AD (${OCPUS} OCPU / ${MEM_GB} GB)"
-  R=$(oci compute instance launch --compartment-id "$T" --availability-domain "$AD" \
-      --shape "$SHAPE" --shape-config "{\"ocpus\":$OCPUS,\"memoryInGBs\":$MEM_GB}" \
-      --image-id "$IMAGE_ID" --subnet-id "$SUBNET_ID" --assign-public-ip true \
-      --display-name "$NAME" --metadata "$META" 2>&1)
-  if [ $? -eq 0 ]; then
-    echo "  SUCCESS: 인스턴스 생성 요청 성공 → 콘솔에서 공인 IP 확인 후 워크플로를 끄세요."
-    [ -n "${GITHUB_OUTPUT:-}" ] && echo "created=true" >> "$GITHUB_OUTPUT"
-    exit 0
-  fi
-  echo "$R" | grep -E '"code"|"message"' | head -3 | sed 's/^/    /'
+LOOP_MINUTES="${LOOP_MINUTES:-340}"   # 한 번 실행에서 반복 시도할 최대 시간(분). Actions 작업 한도 6시간보다 짧게
+INTERVAL="${INTERVAL:-120}"           # 시도 간격(초)
+END=$((SECONDS + LOOP_MINUTES * 60))
+TRY=0
+echo "  최대 ${LOOP_MINUTES}분 동안 ${INTERVAL}초 간격으로 반복 시도합니다."
+while [ "$SECONDS" -lt "$END" ]; do
+  for AD in "${ADS[@]}"; do
+    TRY=$((TRY+1))
+    echo "  [$(date '+%H:%M:%S')] 시도 #$TRY: $AD (${OCPUS} OCPU / ${MEM_GB} GB)"
+    R=$(oci compute instance launch --compartment-id "$T" --availability-domain "$AD" \
+        --shape "$SHAPE" --shape-config "{\"ocpus\":$OCPUS,\"memoryInGBs\":$MEM_GB}" \
+        --image-id "$IMAGE_ID" --subnet-id "$SUBNET_ID" --assign-public-ip true \
+        --display-name "$NAME" --metadata "$META" 2>&1)
+    if [ $? -eq 0 ]; then
+      echo "  SUCCESS: 인스턴스 생성 요청 성공 → 콘솔에서 공인 IP 확인 후 워크플로를 끄세요."
+      [ -n "${GITHUB_OUTPUT:-}" ] && echo "created=true" >> "$GITHUB_OUTPUT"
+      exit 0
+    fi
+    MSG=$(echo "$R" | grep -E '"code"|"message"' | head -3)
+    echo "$MSG" | sed 's/^/    /'
+    if echo "$R" | grep -qiE 'out of host capacity|outofhostcapacity|out of capacity|InternalError|ServiceUnavailable'; then
+      :   # 자원 부족 등 일시적 오류 → 계속 재시도
+    elif echo "$R" | grep -qiE 'TooManyRequests|429'; then
+      echo "    요청 제한 → 60초 추가 대기"; sleep 60
+    else
+      echo "  재시도해도 해결되지 않는 오류입니다(인증/한도/설정). 반복을 중단합니다."
+      [ -n "${GITHUB_OUTPUT:-}" ] && echo "created=false" >> "$GITHUB_OUTPUT"
+      exit 1
+    fi
+  done
+  sleep "$INTERVAL"
 done
+echo "  이번 실행 시간이 끝났습니다. (총 ${TRY}회 시도, 생성 실패)"
 [ -n "${GITHUB_OUTPUT:-}" ] && echo "created=false" >> "$GITHUB_OUTPUT"
-exit 0   # 실패해도 워크플로 실패 알림이 반복되지 않도록 0 반환
+exit 0
